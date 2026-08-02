@@ -7,7 +7,7 @@ Ollama и бот на одном ПК с GPU:
 ```bash
 ollama serve   # если ещё не запущена
 ollama pull qwen2.5:14b
-cd japan-tutor
+cd D:\DEV\japan-tutor
 python main.py
 ```
 
