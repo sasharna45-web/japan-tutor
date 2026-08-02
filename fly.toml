@@ -1,0 +1,27 @@
+# Deploy: https://fly.io
+# 1) install flyctl, then from japan-tutor/:
+#    fly auth login
+#    fly launch --no-deploy --name jlpt-n5-bot --region ams
+#    fly secrets set TELEGRAM_BOT_TOKEN=... GROQ_API_KEY=...
+#    fly volumes create bot_data --size 1 --region ams
+#    fly deploy
+
+app = "jlpt-n5-bot"
+primary_region = "ams"
+
+[build]
+
+[env]
+  GROQ_MODEL = "llama-3.3-70b-versatile"
+
+[processes]
+  app = "python main.py"
+
+[[mounts]]
+  source = "bot_data"
+  destination = "/data"
+
+[[vm]]
+  memory = "256mb"
+  cpu_kind = "shared"
+  cpus = 1
