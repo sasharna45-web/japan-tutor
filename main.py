@@ -37,7 +37,7 @@ TOTAL_LESSONS = 100
 SRS_BATCH = 15
 DEFAULT_OLLAMA_MODEL = "qwen2.5:14b"
 EXAM_TURNS = 5
-TRIP_DATE = date.fromisoformat(os.getenv("TRIP_DATE", "2026-08-20"))
+TRIP_DATE = date.fromisoformat(os.getenv("TRIP_DATE", "2026-09-09"))
 
 BTN_COURSE = "📚 Курс N5"
 BTN_SRS = "🎴 Повторение (SRS)"
@@ -82,12 +82,21 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class Card:
-    item_type: str  # vocabulary | grammar
+    item_type: str  # vocabulary | grammar | travel | emergency
     item_id: str
     front_ja: str
     tags: list[str]
     answer_text: str
     reverse: bool = False
+
+
+PHRASE_TYPES = {"travel", "emergency"}
+CARD_KIND = {
+    "vocabulary": "Слово",
+    "grammar": "Грамматика",
+    "travel": "Фраза · поездка",
+    "emergency": "Фраза · срочно",
+}
 
 
 def load_kb() -> dict[str, Any]:
@@ -117,6 +126,9 @@ def init_db() -> None:
                 correct INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, item_type, item_id)
             );
+            -- Ghost rows: shown in SRS but never graded → inflate due.
+            DELETE FROM progress WHERE total_reviews = 0;
+
 
             CREATE TABLE IF NOT EXISTS user_state (
                 user_id INTEGER PRIMARY KEY,
@@ -345,6 +357,9 @@ async def edit_message(
 
 def vocab_to_card(v: dict[str, Any], *, reverse: bool = False) -> Card:
     tags = list(v.get("tags") or [])
+    kanji = (v.get("kanji") or "").strip()
+    kana = (v.get("kana") or "").strip()
+    ja_front = kanji if kanji and kanji != "-" else kana
     if reverse:
         front = (
             f"{escape_md(v.get('translation_ru', ''))}\n"
@@ -352,15 +367,15 @@ def vocab_to_card(v: dict[str, Any], *, reverse: bool = False) -> Card:
         )
         answer = (
             f"📖 *{escape_md(v['id'])}* · RU→JA\n"
-            f"Японский: {escape_md(v.get('kanji', '-'))} / "
-            f"{escape_md(v.get('kana', ''))}\n"
+            f"Японский: {escape_md(kanji or '-')} / "
+            f"{escape_md(kana)}\n"
             f"Ромадзи: `{escape_md(v.get('romaji', ''))}`\n"
             f"POS: {escape_md(v.get('pos', ''))}\n"
             f"Пример: {escape_md(v.get('example_ja', ''))}\n"
             f"→ {escape_md(v.get('example_ru', ''))}"
         )
     else:
-        front = f"{escape_md(v.get('kanji', '-'))}\n{escape_md(v.get('kana', ''))}"
+        front = f"{escape_md(ja_front)}\n{escape_md(kana)}" if kanji and kanji != "-" else escape_md(kana)
         answer = (
             f"📖 *{escape_md(v['id'])}*\n"
             f"Перевод: {escape_md(v.get('translation_ru', ''))}\n"
@@ -387,8 +402,50 @@ def grammar_to_card(g: dict[str, Any]) -> Card:
     return Card("grammar", g["id"], front, tags, answer, reverse=False)
 
 
+def phrase_to_card(
+    section: str,
+    p: dict[str, Any],
+    *,
+    reverse: bool = False,
+) -> Card:
+    """Travel / emergency phrase card."""
+    tags = [f"#{section}", "#travel"]
+    situation = escape_md(p.get("situation", ""))
+    ja = escape_md(p.get("phrase_ja") or p.get("kanji_kana") or "")
+    reading = escape_md(p.get("kanji_kana") or "")
+    ru = escape_md(p.get("translation_ru", ""))
+    romaji = escape_md(p.get("romaji", ""))
+    if reverse:
+        front = f"{ru}\n_Ситуация: {situation}_"
+        answer = (
+            f"📖 *{escape_md(p['id'])}* · RU→JA\n"
+            f"Японский: {ja}\n"
+            f"Чтение: {reading}\n"
+            f"Ромадзи: `{romaji}`\n"
+            f"Ситуация: {situation}"
+        )
+    else:
+        front = f"{ja}\n_{situation}_"
+        answer = (
+            f"📖 *{escape_md(p['id'])}*\n"
+            f"Перевод: {ru}\n"
+            f"Чтение: {reading}\n"
+            f"Ромадзи: `{romaji}`\n"
+            f"Ситуация: {situation}"
+        )
+    return Card(section, p["id"], front, tags, answer, reverse=reverse)
+
+
+def list_phrases(kb: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    for section in ("travel", "emergency"):
+        for item in kb.get(section, []):
+            out.append((section, item))
+    return out
+
+
 def build_lesson(kb: dict[str, Any], lesson_index: int) -> list[Card]:
-    """Lesson = 5 vocab (travel-first) + 1 grammar for lessons 0..59."""
+    """Lesson = 5 vocab + grammar (0–59) or travel phrase (60+)."""
     if lesson_index < 0 or lesson_index >= TOTAL_LESSONS:
         return []
     vocab = sorted(kb.get("vocabulary", []), key=vocab_priority_key)
@@ -398,6 +455,12 @@ def build_lesson(kb: dict[str, Any], lesson_index: int) -> list[Card]:
     cards = [vocab_to_card(v) for v in chunk]
     if lesson_index < len(grammar):
         cards.append(grammar_to_card(grammar[lesson_index]))
+    else:
+        phrases = list_phrases(kb)
+        pi = lesson_index - len(grammar)
+        if 0 <= pi < len(phrases):
+            section, item = phrases[pi]
+            cards.append(phrase_to_card(section, item))
     return cards
 
 
@@ -406,37 +469,56 @@ def lesson_title(kb: dict[str, Any], lesson_index: int) -> str:
     if not cards:
         return "Курс завершён 🎉"
     g = next((c for c in cards if c.item_type == "grammar"), None)
-    g_part = f" + грамматика `{g.item_id}`" if g else " (только слова)"
+    ph = next((c for c in cards if c.item_type in PHRASE_TYPES), None)
+    if g:
+        extra = f" + грамматика `{g.item_id}`"
+    elif ph:
+        extra = f" + фраза поездки `{ph.item_id}`"
+    else:
+        extra = " (только слова)"
     return (
         f"Урок *{lesson_index + 1}/{TOTAL_LESSONS}* · "
-        f"{VOCAB_PER_LESSON} слов{g_part}"
+        f"{VOCAB_PER_LESSON} слов{extra}"
     )
 
 
-def pick_card(kb: dict[str, Any], user_id: int) -> Card | None:
-    """Prefer due cards, then priority-tagged new items, then any new item."""
-    due = get_due_keys(user_id)
-    all_cards = [vocab_to_card(v) for v in kb.get("vocabulary", [])]
-    all_cards += [grammar_to_card(g) for g in kb.get("grammar", [])]
-    if not all_cards:
+def unlocked_cards(kb: dict[str, Any], user_id: int) -> list[Card]:
+    """Cards from completed course lessons only (lesson_index = next lesson)."""
+    course = get_course(user_id)
+    lesson_i = int(course["lesson_index"])
+    seen: dict[tuple[str, str], Card] = {}
+    for i in range(max(0, lesson_i)):
+        for card in build_lesson(kb, i):
+            seen[(card.item_type, card.item_id)] = card
+    return list(seen.values())
+
+
+def pick_card(
+    kb: dict[str, Any],
+    user_id: int,
+    *,
+    buried: set[tuple[str, str]] | None = None,
+) -> Card | None:
+    """Due unlocked cards only. Prefer leeches, then priority tags. No random new."""
+    buried = buried or set()
+    unlocked = unlocked_cards(kb, user_id)
+    if not unlocked:
         return None
 
-    due_cards = [c for c in all_cards if (c.item_type, c.item_id) in due]
-    if due_cards:
-        prio_due = [c for c in due_cards if PRIORITY_TAGS & set(c.tags)]
-        return random.choice(prio_due or due_cards)
+    due = get_due_keys(user_id)
+    due_cards = [
+        c
+        for c in unlocked
+        if (c.item_type, c.item_id) in due and (c.item_type, c.item_id) not in buried
+    ]
+    if not due_cards:
+        return None
 
-    with connect_db() as conn:
-        seen = {
-            (r["item_type"], r["item_id"])
-            for r in conn.execute(
-                "SELECT item_type, item_id FROM progress WHERE user_id = ?",
-                (user_id,),
-            ).fetchall()
-        }
-
-    new_cards = [c for c in all_cards if (c.item_type, c.item_id) not in seen]
-    pool = new_cards or all_cards
+    leech_keys = {
+        (r["item_type"], r["item_id"]) for r in get_leeches(user_id, limit=50)
+    }
+    leech_due = [c for c in due_cards if (c.item_type, c.item_id) in leech_keys]
+    pool = leech_due or due_cards
     prio = [c for c in pool if PRIORITY_TAGS & set(c.tags)]
     return random.choice(prio or pool)
 
@@ -446,11 +528,14 @@ def trip_days_left() -> int:
 
 
 def cap_interval_for_trip(interval: int) -> int:
-    """Cap reviews only while preparing for the trip; after trip — normal SRS."""
+    """Soft cap near the trip; early on — normal SM-2 intervals."""
     days_left = trip_days_left()
     if days_left <= 0:
         return interval
-    return min(interval, max(1, days_left // 2))
+    if days_left > 21:
+        return interval
+    # Last 3 weeks: don't collapse everything to «tomorrow».
+    return min(interval, max(2, days_left // 3))
 
 
 def apply_srs(user_id: int, item_type: str, item_id: str, grade: str) -> int:
@@ -543,8 +628,8 @@ def get_review_count(user_id: int, item_type: str, item_id: str) -> int:
 
 
 def should_reverse_card(user_id: int, item_type: str, item_id: str) -> bool:
-    """After first SRS sighting, ~50% of vocab reviews are RU→JA."""
-    if item_type != "vocabulary":
+    """After first SRS sighting, ~50% of vocab/phrase reviews are RU→JA."""
+    if item_type not in ({"vocabulary"} | PHRASE_TYPES):
         return False
     if get_review_count(user_id, item_type, item_id) < 1:
         return False
@@ -620,6 +705,13 @@ def count_due(user_id: int) -> int:
         )
 
 
+def count_due_unlocked(kb: dict[str, Any], user_id: int) -> int:
+    """Due among cards unlocked by completed lessons (honest study queue)."""
+    due = get_due_keys(user_id)
+    unlocked = {(c.item_type, c.item_id) for c in unlocked_cards(kb, user_id)}
+    return len(due & unlocked)
+
+
 def stats_action_keyboard(due: int) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if due:
@@ -637,7 +729,7 @@ def stats_action_keyboard(due: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def progress_stats(user_id: int) -> tuple[str, int]:
+def progress_stats(user_id: int, kb: dict[str, Any] | None = None) -> tuple[str, int]:
     today = date.today().isoformat()
     course = get_course(user_id)
     lesson_i = int(course["lesson_index"])
@@ -654,7 +746,7 @@ def progress_stats(user_id: int) -> tuple[str, int]:
             "SELECT COUNT(*) AS n FROM progress WHERE user_id = ?",
             (user_id,),
         ).fetchone()["n"]
-        due = conn.execute(
+        due_raw = conn.execute(
             """
             SELECT COUNT(*) AS n FROM progress
             WHERE user_id = ? AND next_review <= ?
@@ -682,8 +774,8 @@ def progress_stats(user_id: int) -> tuple[str, int]:
     correct = int(reviews["c"])
     acc = (correct / total_reviews * 100) if total_reviews else 0.0
     leeches = get_leeches(user_id)
-    batch = min(SRS_BATCH, int(due)) if due else SRS_BATCH
-    due = int(due)
+    due = count_due_unlocked(kb, user_id) if kb is not None else int(due_raw)
+    batch = min(SRS_BATCH, due) if due else SRS_BATCH
 
     if days_left > 0:
         trip_line = f"До поездки: *{days_left}* дн. (`{TRIP_DATE.isoformat()}`)"
@@ -713,7 +805,7 @@ def progress_stats(user_id: int) -> tuple[str, int]:
         "",
         "🎴 *SRS*",
         f"Карточек в SRS: *{total}*",
-        f"К повторению сегодня: *{due}*",
+        f"К повторению (пройденные уроки): *{due}*",
         f"Сессия: пачками по *{SRS_BATCH}* "
         f"(сейчас удобно взять *{batch}*)",
         f"Всего ответов: *{total_reviews}* "
@@ -731,8 +823,14 @@ def progress_stats(user_id: int) -> tuple[str, int]:
     if by_type:
         lines.append("")
         lines.append("По разделам SRS:")
+        type_labels = {
+            "vocabulary": "слова",
+            "grammar": "грамматика",
+            "travel": "фразы поездки",
+            "emergency": "срочные фразы",
+        }
         for row in by_type:
-            label = "слова" if row["item_type"] == "vocabulary" else "грамматика"
+            label = type_labels.get(row["item_type"], row["item_type"])
             lines.append(f"• {label}: {row['n']}")
     else:
         lines.append("\nSRS пока пуст — пройди урок курса 📚")
@@ -746,24 +844,36 @@ def find_card(
     *,
     reverse: bool = False,
 ) -> Card | None:
-    section = "vocabulary" if item_type == "vocabulary" else "grammar"
-    for item in kb.get(section, []):
-        if item["id"] != item_id:
-            continue
-        if item_type == "vocabulary":
-            return vocab_to_card(item, reverse=reverse)
-        return grammar_to_card(item)
+    if item_type == "vocabulary":
+        for item in kb.get("vocabulary", []):
+            if item["id"] == item_id:
+                return vocab_to_card(item, reverse=reverse)
+        return None
+    if item_type == "grammar":
+        for item in kb.get("grammar", []):
+            if item["id"] == item_id:
+                return grammar_to_card(item)
+        return None
+    if item_type in PHRASE_TYPES:
+        for item in kb.get(item_type, []):
+            if item["id"] == item_id:
+                return phrase_to_card(item_type, item, reverse=reverse)
+        return None
     return None
+
+
+def card_kind(card: Card) -> str:
+    return CARD_KIND.get(card.item_type, card.item_type)
 
 
 def format_front(card: Card) -> str:
     tags = " ".join(card.tags) if card.tags else "—"
-    kind = "Слово" if card.item_type == "vocabulary" else "Грамматика"
+    kind = card_kind(card)
     if card.reverse:
-        hint = "_Вспомни японское слово (и чтение)._"
+        hint = "_Вспомни японское (и чтение)._"
         direction = " · RU→JA"
     else:
-        hint = "_Вспомни перевод и пример._"
+        hint = "_Вспомни перевод._"
         direction = ""
     return (
         f"🎴 *{kind}* `{card.item_id}`{direction}\n\n"
@@ -773,15 +883,48 @@ def format_front(card: Card) -> str:
     )
 
 
-def format_study(card: Card, lesson_index: int, pos: int, total: int) -> str:
-    kind = "Слово" if card.item_type == "vocabulary" else "Грамматика"
+def format_study(
+    card: Card,
+    lesson_index: int,
+    pos: int,
+    total: int,
+    *,
+    revealed: bool = False,
+) -> str:
+    kind = card_kind(card)
+    body = (
+        f"{card.front_ja}\n\n{card.answer_text}"
+        if revealed
+        else f"{card.front_ja}\n\n_Сначала вспомни, потом открой ответ._"
+    )
     return (
         f"📚 Урок {lesson_index + 1}/{TOTAL_LESSONS} · изучение "
         f"{pos + 1}/{total}\n"
         f"*{kind}* `{card.item_id}`\n\n"
-        f"{card.front_ja}\n\n"
-        f"{card.answer_text}"
+        f"{body}"
     )
+
+
+def quiz_card_for_pos(cards: list[Card], pos: int, kb: dict[str, Any]) -> Card:
+    """Alternate RU→JA for vocab/phrases on odd quiz positions."""
+    card = cards[pos]
+    if card.item_type in ({"vocabulary"} | PHRASE_TYPES) and pos % 2 == 1:
+        rev = find_card(kb, card.item_type, card.item_id, reverse=True)
+        if rev:
+            return rev
+    return card
+
+
+def remedial_cards(kb: dict[str, Any], wrong_keys: list[str]) -> list[Card]:
+    out: list[Card] = []
+    for key in wrong_keys:
+        if ":" not in key:
+            continue
+        item_type, item_id = key.split(":", 1)
+        card = find_card(kb, item_type, item_id)
+        if card:
+            out.append(card)
+    return out
 
 
 def show_answer_keyboard() -> InlineKeyboardMarkup:
@@ -825,7 +968,14 @@ def course_hub_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def study_keyboard() -> InlineKeyboardMarkup:
+def study_keyboard(*, revealed: bool = False) -> InlineKeyboardMarkup:
+    if not revealed:
+        return InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("👀 Показать ответ", callback_data="course:study_show")],
+                [InlineKeyboardButton("🏠 В меню", callback_data="course:menu")],
+            ]
+        )
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("👌 Понял → дальше", callback_data="course:study_next")],
@@ -878,11 +1028,12 @@ async def start_card_session(
     if new_batch or context.user_data.get("srs_left") is None:
         context.user_data["srs_left"] = SRS_BATCH
         context.user_data["srs_done"] = 0
+        context.user_data["srs_buried"] = set()
 
     left = int(context.user_data.get("srs_left", 0))
     done = int(context.user_data.get("srs_done", 0))
     if left <= 0:
-        due_n = len(get_due_keys(user_id))
+        due_n = count_due_unlocked(kb, user_id)
         text = (
             f"✅ Сессия из {SRS_BATCH} карточек завершена.\n"
             f"Ещё к повторению сегодня: *{due_n}*.\n\n"
@@ -899,9 +1050,27 @@ async def start_card_session(
             )
         return
 
-    card = pick_card(kb, user_id)
+    buried = context.user_data.get("srs_buried") or set()
+    card = pick_card(kb, user_id, buried=buried)
     if not card:
-        text = "База знаний пуста 😅"
+        unlocked_n = len(unlocked_cards(kb, user_id))
+        due_n = count_due_unlocked(kb, user_id)
+        if unlocked_n == 0:
+            text = (
+                "SRS пока пуст — сначала пройди урок в «📚 Курс N5».\n"
+                "Повторение берёт только уже изученное."
+            )
+        elif due_n == 0:
+            text = (
+                "На сегодня due нет ✅\n"
+                "Можно идти в курс или симулятор."
+            )
+        else:
+            text = (
+                "В этой пачке больше нечего показать "
+                "(остальное пропущено до конца сессии)."
+            )
+        context.user_data["srs_left"] = None
         if edit and update.callback_query:
             await edit_message(update.callback_query, text)
         elif update.message:
@@ -912,12 +1081,13 @@ async def start_card_session(
     if reverse:
         card = find_card(kb, card.item_type, card.item_id, reverse=True) or card
 
-    ensure_progress_row(user_id, card.item_type, card.item_id)
     set_mode(user_id, "srs", card.item_type, card.item_id)
     context.user_data["card_reverse"] = card.reverse
 
     progress = f"Сессия {done + 1}/{done + left}"
-    text = f"{progress}\n\n{format_front(card)}"
+    flash = context.user_data.pop("srs_flash", None)
+    prefix = f"{flash}\n\n" if flash else ""
+    text = f"{prefix}{progress}\n\n{format_front(card)}"
     markup = show_answer_keyboard()
 
     if edit and update.callback_query:
@@ -934,7 +1104,9 @@ async def start_card_session(
         )
     elif update.message:
         await update.message.reply_text(
-            f"Повторение SRS — пачка до *{SRS_BATCH}*\n\n{text}",
+            f"Повторение SRS — пачка до *{SRS_BATCH}*\n"
+            "_Только карточки из пройденных уроков._\n\n"
+            f"{text}",
             parse_mode="Markdown",
             reply_markup=markup,
         )
@@ -1001,44 +1173,14 @@ async def render_course_step(
     user_id = update.effective_user.id
     course = get_course(user_id)
     lesson_i = int(course["lesson_index"])
-    cards = build_lesson(kb, lesson_i)
-
-    if not cards:
-        await show_course_hub(update, context, edit=edit)
-        return
-
     phase = course["phase"]
     pos = int(course["study_pos"])
     set_mode(user_id, "course")
 
-    if phase == "done":
-        completed = lesson_i  # already advanced after quiz
-        text = (
-            f"✅ Урок {completed}/{TOTAL_LESSONS} завершён!\n\n"
-            "Материал добавлен в SRS. Можно идти дальше или повторить."
-        )
-        markup = course_done_keyboard()
-    elif phase == "study":
-        if pos >= len(cards):
-            save_course(user_id, study_pos=0, phase="quiz", quiz_wrong=[])
-            pos = 0
-            phase = "quiz"
-        if phase == "study":
-            card = cards[pos]
-            set_mode(user_id, "course", card.item_type, card.item_id)
-            text = format_study(card, lesson_i, pos, len(cards))
-            markup = study_keyboard()
-        else:
-            card = cards[0]
-            set_mode(user_id, "course", card.item_type, card.item_id)
-            text = (
-                f"📝 Урок {lesson_i + 1}/{TOTAL_LESSONS} · проверка "
-                f"1/{len(cards)}\n\n"
-                f"{format_front(card)}"
-            )
-            markup = course_quiz_show_keyboard()
-    else:  # quiz
-        if pos >= len(cards):
+    if phase == "remedial":
+        wrong: list[str] = json.loads(course["quiz_wrong"] or "[]")
+        cards = remedial_cards(kb, wrong)
+        if not cards or pos >= len(cards):
             save_course(
                 user_id,
                 lesson_index=lesson_i + 1,
@@ -1048,19 +1190,87 @@ async def render_course_step(
             )
             text = (
                 f"✅ Урок {lesson_i + 1}/{TOTAL_LESSONS} завершён!\n\n"
-                "Элементы урока ушли в SRS.\n"
+                "Слабые добили повторной проверкой — всё в SRS.\n"
                 f"Дальше: урок {min(lesson_i + 2, TOTAL_LESSONS)}."
             )
             markup = course_done_keyboard()
         else:
-            card = cards[pos]
+            card = quiz_card_for_pos(cards, pos, kb)
             set_mode(user_id, "course", card.item_type, card.item_id)
+            context.user_data["card_reverse"] = card.reverse
             text = (
-                f"📝 Урок {lesson_i + 1}/{TOTAL_LESSONS} · проверка "
-                f"{pos + 1}/{len(cards)}\n\n"
+                f"🩹 Добивка слабых {pos + 1}/{len(cards)}\n\n"
                 f"{format_front(card)}"
             )
             markup = course_quiz_show_keyboard()
+    elif phase == "done":
+        completed = lesson_i  # already advanced after quiz
+        text = (
+            f"✅ Урок {completed}/{TOTAL_LESSONS} завершён!\n\n"
+            "Материал добавлен в SRS. Можно идти дальше или повторить."
+        )
+        markup = course_done_keyboard()
+    else:
+        cards = build_lesson(kb, lesson_i)
+        if not cards:
+            await show_course_hub(update, context, edit=edit)
+            return
+
+        if phase == "study":
+            if pos >= len(cards):
+                save_course(user_id, study_pos=0, phase="quiz", quiz_wrong=[])
+                pos = 0
+                phase = "quiz"
+            if phase == "study":
+                card = cards[pos]
+                set_mode(user_id, "course", card.item_type, card.item_id)
+                text = format_study(card, lesson_i, pos, len(cards), revealed=False)
+                markup = study_keyboard(revealed=False)
+            else:
+                card = quiz_card_for_pos(cards, 0, kb)
+                set_mode(user_id, "course", card.item_type, card.item_id)
+                context.user_data["card_reverse"] = card.reverse
+                text = (
+                    f"📝 Урок {lesson_i + 1}/{TOTAL_LESSONS} · проверка "
+                    f"1/{len(cards)}\n\n"
+                    f"{format_front(card)}"
+                )
+                markup = course_quiz_show_keyboard()
+        else:  # quiz
+            if pos >= len(cards):
+                wrong = json.loads(course["quiz_wrong"] or "[]")
+                if wrong:
+                    save_course(
+                        user_id,
+                        study_pos=0,
+                        phase="remedial",
+                        quiz_wrong=wrong,
+                    )
+                    await render_course_step(update, context, edit=edit)
+                    return
+                save_course(
+                    user_id,
+                    lesson_index=lesson_i + 1,
+                    study_pos=0,
+                    phase="done",
+                    quiz_wrong=[],
+                )
+                text = (
+                    f"✅ Урок {lesson_i + 1}/{TOTAL_LESSONS} завершён!\n\n"
+                    "Элементы урока ушли в SRS.\n"
+                    f"Дальше: урок {min(lesson_i + 2, TOTAL_LESSONS)}."
+                )
+                markup = course_done_keyboard()
+            else:
+                card = quiz_card_for_pos(cards, pos, kb)
+                set_mode(user_id, "course", card.item_type, card.item_id)
+                context.user_data["card_reverse"] = card.reverse
+                text = (
+                    f"📝 Урок {lesson_i + 1}/{TOTAL_LESSONS} · проверка "
+                    f"{pos + 1}/{len(cards)}\n\n"
+                    f"{format_front(card)}"
+                )
+                markup = course_quiz_show_keyboard()
 
     if edit and update.callback_query:
         await edit_message(update.callback_query, 
@@ -1170,7 +1380,8 @@ async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     set_mode(user_id, "menu")
-    text_stats, due = progress_stats(user_id)
+    kb = context.application.bot_data["kb"]
+    text_stats, due = progress_stats(user_id, kb)
     await update.message.reply_text(
         text_stats,
         parse_mode="Markdown",
@@ -1224,7 +1435,8 @@ async def on_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if text == BTN_STATS:
         set_mode(user_id, "menu")
-        text_stats, due = progress_stats(user_id)
+        kb = context.application.bot_data["kb"]
+        text_stats, due = progress_stats(user_id, kb)
         await update.message.reply_text(
             text_stats,
             parse_mode="Markdown",
@@ -1262,6 +1474,11 @@ async def on_srs_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == CALLBACK_SKIP:
+        item_type = state["current_type"]
+        item_id = state["current_id"]
+        buried = context.user_data.setdefault("srs_buried", set())
+        if item_type and item_id:
+            buried.add((item_type, item_id))
         left = int(context.user_data.get("srs_left", 1)) - 1
         done = int(context.user_data.get("srs_done", 0)) + 1
         context.user_data["srs_left"] = max(left, 0)
@@ -1300,13 +1517,12 @@ async def on_srs_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         }
         left = int(context.user_data.get("srs_left", 1)) - 1
         done = int(context.user_data.get("srs_done", 0)) + 1
-        context.user_data["srs_left"] = left
+        context.user_data["srs_left"] = max(left, 0)
         context.user_data["srs_done"] = done
-        await edit_message(query, 
-            f"{labels.get(grade, grade)}\n\n{card.answer_text}",
-            parse_mode="Markdown",
-            reply_markup=after_rate_keyboard(),
-        )
+        # Короткий вердикт, сразу следующая — без лишнего «Следующая».
+        context.user_data["srs_flash"] = labels.get(grade, grade)
+        await start_card_session(update, context, edit=True)
+        return
 
 
 async def on_course_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1357,20 +1573,44 @@ async def on_course_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await render_course_step(update, context, edit=True)
         return
 
+    if data == "course:study_show":
+        course = get_course(user_id)
+        lesson_i = int(course["lesson_index"])
+        cards = build_lesson(kb, lesson_i)
+        pos = int(course["study_pos"])
+        if not cards or pos >= len(cards):
+            await render_course_step(update, context, edit=True)
+            return
+        card = cards[pos]
+        await edit_message(
+            query,
+            format_study(card, lesson_i, pos, len(cards), revealed=True),
+            parse_mode="Markdown",
+            reply_markup=study_keyboard(revealed=True),
+        )
+        return
+
     course = get_course(user_id)
     lesson_i = int(course["lesson_index"])
-    cards = build_lesson(kb, lesson_i)
+    phase = course["phase"]
     pos = int(course["study_pos"])
+    wrong: list[str] = json.loads(course["quiz_wrong"] or "[]")
+
+    if phase == "remedial":
+        cards = remedial_cards(kb, wrong)
+    else:
+        cards = build_lesson(kb, lesson_i)
+
     if not cards or pos >= len(cards):
         await render_course_step(update, context, edit=True)
         return
 
-    card = cards[pos]
-    wrong: list[str] = json.loads(course["quiz_wrong"] or "[]")
+    card = quiz_card_for_pos(cards, pos, kb) if phase in {"quiz", "remedial"} else cards[pos]
 
     if data == "course:quiz_show":
+        label = "🩹 Добивка" if phase == "remedial" else "📝 Проверка"
         await edit_message(query, 
-            f"📝 Проверка {pos + 1}/{len(cards)}\n\n"
+            f"{label} {pos + 1}/{len(cards)}\n\n"
             f"{format_front(card)}\n\n———\n{card.answer_text}",
             parse_mode="Markdown",
             reply_markup=course_quiz_rate_keyboard(),
@@ -1382,22 +1622,78 @@ async def on_course_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         apply_srs(user_id, card.item_type, card.item_id, grade)
         key = f"{card.item_type}:{card.item_id}"
         weak = grade in {"again", "hard"}
-        if weak and key not in wrong:
-            wrong.append(key)
+        if phase != "remedial":
+            if weak and key not in wrong:
+                wrong.append(key)
         next_pos = pos + 1
+
+        if phase == "remedial":
+            if next_pos >= len(cards):
+                save_course(
+                    user_id,
+                    lesson_index=lesson_i + 1,
+                    study_pos=0,
+                    phase="done",
+                    quiz_wrong=[],
+                )
+                text = (
+                    f"✅ Урок {lesson_i + 1}/{TOTAL_LESSONS} завершён!\n\n"
+                    f"Добивка слабых: *{len(wrong)}* — в SRS на сегодня.\n"
+                    f"Дальше: урок {min(lesson_i + 2, TOTAL_LESSONS)}."
+                )
+                await edit_message(
+                    query,
+                    text,
+                    parse_mode="Markdown",
+                    reply_markup=course_done_keyboard(),
+                )
+            else:
+                save_course(
+                    user_id,
+                    study_pos=next_pos,
+                    phase="remedial",
+                    quiz_wrong=wrong,
+                )
+                nxt = quiz_card_for_pos(cards, next_pos, kb)
+                set_mode(user_id, "course", nxt.item_type, nxt.item_id)
+                context.user_data["card_reverse"] = nxt.reverse
+                verdict = {
+                    "again": "🔁",
+                    "hard": "😓",
+                    "good": "✅",
+                    "easy": "⚡",
+                }.get(grade, "✅")
+                await edit_message(
+                    query,
+                    f"{verdict}\n\n"
+                    f"🩹 Добивка {next_pos + 1}/{len(cards)}\n\n"
+                    f"{format_front(nxt)}",
+                    parse_mode="Markdown",
+                    reply_markup=course_quiz_show_keyboard(),
+                )
+            return
+
         if next_pos >= len(cards):
+            if wrong:
+                save_course(
+                    user_id,
+                    study_pos=0,
+                    phase="remedial",
+                    quiz_wrong=wrong,
+                )
+                await render_course_step(update, context, edit=True)
+                return
             save_course(
                 user_id,
                 lesson_index=lesson_i + 1,
                 study_pos=0,
                 phase="done",
-                quiz_wrong=wrong,
+                quiz_wrong=[],
             )
-            missed = len(wrong)
             text = (
                 f"✅ Урок {lesson_i + 1}/{TOTAL_LESSONS} завершён!\n\n"
-                f"Слабых на проверке: *{missed}*\n"
-                "Всё ушло в SRS (слабые — на сегодня).\n\n"
+                "Слабых на проверке: *0*\n"
+                "Всё ушло в SRS.\n\n"
                 f"Дальше: урок {min(lesson_i + 2, TOTAL_LESSONS)}."
             )
             await edit_message(query, 
@@ -1407,8 +1703,9 @@ async def on_course_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
         else:
             save_course(user_id, study_pos=next_pos, phase="quiz", quiz_wrong=wrong)
-            nxt = cards[next_pos]
+            nxt = quiz_card_for_pos(cards, next_pos, kb)
             set_mode(user_id, "course", nxt.item_type, nxt.item_id)
+            context.user_data["card_reverse"] = nxt.reverse
             verdict = {
                 "again": "🔁",
                 "hard": "😓",
